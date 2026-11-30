@@ -26,6 +26,11 @@ type Config struct {
 	MaxDiffLines int
 	HTTPTimeout  time.Duration
 	AITimeout    time.Duration
+
+	SkillsEnabled  bool
+	SkillsCacheDir string
+	SkillsTimeout  time.Duration
+	SkillsMaxRunes int
 }
 
 // Load 读取环境变量并校验配置。
@@ -41,6 +46,11 @@ func Load() (Config, error) {
 		MaxDiffLines:  envInt("RF_MAX_DIFF_LINES", 400),
 		HTTPTimeout:   envDuration("RF_HTTP_TIMEOUT", 30*time.Second),
 		AITimeout:     envDuration("RF_AI_TIMEOUT", 90*time.Second),
+
+		SkillsEnabled:  envBool("RF_SKILLS_ENABLED", true),
+		SkillsCacheDir: strings.TrimSpace(os.Getenv("RF_SKILLS_CACHE_DIR")),
+		SkillsTimeout:  envDuration("RF_SKILLS_TIMEOUT", 15*time.Second),
+		SkillsMaxRunes: envInt("RF_SKILLS_MAX_RUNES", 12000),
 	}
 
 	// 有 key 时默认开启 AI；显式设置 RF_AI_ENABLED=false 可只用静态检查。
@@ -76,6 +86,9 @@ func (c Config) Validate() error {
 	if c.HTTPTimeout <= 0 || c.AITimeout <= 0 {
 		return fmt.Errorf("RF_HTTP_TIMEOUT / RF_AI_TIMEOUT 必须大于 0")
 	}
+	if c.SkillsEnabled && (c.SkillsTimeout <= 0 || c.SkillsMaxRunes <= 0) {
+		return fmt.Errorf("RF_SKILLS_TIMEOUT / RF_SKILLS_MAX_RUNES 必须大于 0")
+	}
 	for name, raw := range map[string]string{
 		"RF_GITLAB_BASE_URL": c.GitLabBaseURL,
 		"RF_AI_BASE_URL":     c.AIBaseURL,
@@ -101,6 +114,18 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return fallback
+	}
+	return v
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
 	if err != nil {
 		return fallback
 	}

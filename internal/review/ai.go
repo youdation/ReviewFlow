@@ -45,6 +45,7 @@ type AIInput struct {
 	Description string
 	Diff        string
 	StaticNotes []string
+	Skills      string // 由 skills.Registry 渲染的技能指导
 }
 
 // AIFinding 是模型输出的单条原始意见。
@@ -103,10 +104,17 @@ func (c *AIClient) Review(ctx context.Context, input AIInput) (*AIResult, error)
 	content.WriteString("Diff（unified format，新增行的行号来自 @@ 头）：\n")
 	content.WriteString(clip(input.Diff, maxAIDiffRunes))
 
+	system := systemPrompt
+	if input.Skills != "" {
+		system += "\n\n以下是本次审查启用的技能（Skill）指导，必须严格遵循；与输出格式要求冲突时，以 JSON 输出要求为准：\n" + input.Skills
+	}
+	if len(input.StaticNotes) > 0 {
+		system += "\n已由静态检查覆盖的问题（不要重复报告）：" + strings.Join(input.StaticNotes, "；")
+	}
 	payload := map[string]any{
 		"model": c.model,
 		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt + strings.Join(input.StaticNotes, "；")},
+			{"role": "system", "content": system},
 			{"role": "user", "content": content.String()},
 		},
 		"temperature": 0.1,

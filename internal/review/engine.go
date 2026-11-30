@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"reviewflow/internal/gitlab"
+	"reviewflow/internal/skills"
 )
 
 // Engine 编排一次 MR 审查：拉取 diff → 静态检查 + AI → 写回 GitLab。
@@ -15,11 +16,12 @@ type Engine struct {
 	gl           *gitlab.Client
 	ai           *AIClient
 	maxDiffLines int
+	skills       *skills.Registry
 }
 
 // NewEngine 创建审查引擎。
-func NewEngine(gl *gitlab.Client, ai *AIClient, maxDiffLines int) *Engine {
-	return &Engine{gl: gl, ai: ai, maxDiffLines: maxDiffLines}
+func NewEngine(gl *gitlab.Client, ai *AIClient, maxDiffLines int, skillRegistry *skills.Registry) *Engine {
+	return &Engine{gl: gl, ai: ai, maxDiffLines: maxDiffLines, skills: skillRegistry}
 }
 
 // ReviewMR 审查指定 MR。重复对同一 commit 触发时会跳过，保证幂等。
@@ -64,6 +66,12 @@ func (e *Engine) ReviewMR(ctx context.Context, project string, iid int) error {
 	staticResult := RunStaticChecks(mr, e.maxDiffLines, ciStatus)
 	findings := append([]Finding(nil), staticResult.Findings...)
 
+	paths := make([]string, 0, len(mr.Changes))
+	for _, c := range mr.Changes {
+		paths = append(paths, c.NewPath)
+	}
+	skillPrompt, skillNames := e.selectSkills(paths)
+
 	var aiSummary string
 	if e.ai.Enabled() {
 		notes := make([]string, 0, len(staticResult.Summary))
@@ -81,6 +89,7 @@ func (e *Engine) ReviewMR(ctx context.Context, project string, iid int) error {
 			Description: mr.Description,
 			Diff:        diff.String(),
 			StaticNotes: notes,
+			Skills:      skillPrompt,
 		})
 		if err != nil {
 			log.Printf("[reviewflow] AI 审查失败，仅使用静态检查: %v", err)
@@ -94,7 +103,7 @@ func (e *Engine) ReviewMR(ctx context.Context, project string, iid int) error {
 	findings = dedupeFindings(findings)
 	validateLines(findings, mr.Changes)
 
-	summaryBody := renderSummary(mr, staticResult, aiSummary, findings, marker)
+	summaryBody := renderSummary(staticResult, aiSummary, findings, skillNames, marker)
 	if err := e.gl.CreateDiscussion(ctx, project, iid, summaryBody, nil); err != nil {
 		return fmt.Errorf("发布审查总结失败: %w", err)
 	}
@@ -111,6 +120,15 @@ func (e *Engine) ReviewMR(ctx context.Context, project string, iid int) error {
 	}
 	log.Printf("[reviewflow] MR !%d 审查完成：%d 条意见", iid, len(findings))
 	return nil
+}
+
+// selectSkills 根据变更文件选择技能并渲染为提示词片段。
+func (e *Engine) selectSkills(paths []string) (string, []string) {
+	if e.skills == nil {
+		return "", nil
+	}
+	selected := e.skills.Select(skills.DetectLanguages(paths))
+	return e.skills.Render(selected)
 }
 
 // validateLines 丢弃模型臆造的行号：只有 diff 中真实新增的 (文件, 行号) 才允许行内评论。
@@ -160,7 +178,7 @@ func dedupeFindings(findings []Finding) []Finding {
 	return out
 }
 
-func renderSummary(mr *gitlab.MRDetail, result StaticResult, aiSummary string, findings []Finding, marker string) string {
+func renderSummary(result StaticResult, aiSummary string, findings []Finding, skillsUsed []string, marker string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "### 🤖 ReviewFlow 自动检视\n\n> 自动审查仅作辅助，合并决定仍由人工 reviewer 负责。\n\n")
 	fmt.Fprintf(&b, "**变更统计**：%d 个文件，+%d/-%d，共 %d 行\n\n",
@@ -175,6 +193,9 @@ func renderSummary(mr *gitlab.MRDetail, result StaticResult, aiSummary string, f
 
 	if aiSummary != "" {
 		fmt.Fprintf(&b, "**AI 总结**：%s\n\n", strings.ReplaceAll(aiSummary, "\n", " "))
+	}
+	if len(skillsUsed) > 0 {
+		fmt.Fprintf(&b, "**启用的审查技能**：%s\n\n", strings.Join(skillsUsed, "、"))
 	}
 
 	b.WriteString("| Checklist | 结果 | 说明 |\n| --- | --- | --- |\n")

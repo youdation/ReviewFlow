@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestLoad(t *testing.T) {
 	t.Setenv("RF_GITLAB_TOKEN", "tok")
@@ -9,6 +12,7 @@ func TestLoad(t *testing.T) {
 	t.Setenv("RF_AI_ENABLED", "false")
 	t.Setenv("RF_ALLOWED_PROJECTS", " acme/app, 42 ")
 	t.Setenv("RF_MAX_DIFF_LINES", "300")
+	t.Setenv("RF_SKILLS_ENABLED", "false")
 
 	c, err := Load()
 	if err != nil {
@@ -22,6 +26,9 @@ func TestLoad(t *testing.T) {
 	}
 	if c.MaxDiffLines != 300 || c.GitLabBaseURL != "https://gitlab.com/api/v4" {
 		t.Errorf("配置错误: %+v", c)
+	}
+	if c.SkillsEnabled || c.SkillsMaxRunes != 12000 || c.SkillsTimeout != 15*time.Second {
+		t.Errorf("技能配置错误: %+v", c)
 	}
 }
 

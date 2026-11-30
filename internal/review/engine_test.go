@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"reviewflow/internal/gitlab"
+	"reviewflow/internal/skills"
 )
 
 type capturedDiscussion struct {
@@ -69,6 +70,7 @@ func TestReviewMRPostsSummaryAndInlineFindings(t *testing.T) {
 		gitlab.NewClient(glSrv.URL+"/api/v4", "token", 5*time.Second),
 		NewAIClient(aiSrv.URL, "key", "test-model", 5*time.Second),
 		400,
+		skills.New(true, t.TempDir(), time.Second, 6000),
 	)
 
 	if err := engine.ReviewMR(context.Background(), "42", 7); err != nil {
@@ -108,7 +110,7 @@ func TestReviewMRIsIdempotent(t *testing.T) {
 	notes := `[{"id":1,"body":"之前的结果 <!-- reviewflow:review:headsha -->","system":false}]`
 	glSrv := fakeGitLab(t, notes, &posted)
 
-	engine := NewEngine(gitlab.NewClient(glSrv.URL+"/api/v4", "token", 5*time.Second), nil, 400)
+	engine := NewEngine(gitlab.NewClient(glSrv.URL+"/api/v4", "token", 5*time.Second), nil, 400, skills.New(false, t.TempDir(), time.Second, 6000))
 	if err := engine.ReviewMR(context.Background(), "42", 7); err != nil {
 		t.Fatalf("ReviewMR 失败: %v", err)
 	}

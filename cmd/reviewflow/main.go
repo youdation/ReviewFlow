@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"log"
+	"time"
 
 	"reviewflow/internal/config"
 	"reviewflow/internal/gitlab"
 	"reviewflow/internal/review"
 	"reviewflow/internal/server"
+	"reviewflow/internal/skills"
 )
 
 func main() {
@@ -22,7 +25,9 @@ func main() {
 
 	gl := gitlab.NewClient(cfg.GitLabBaseURL, cfg.GitLabToken, cfg.HTTPTimeout)
 	ai := review.NewAIClient(cfg.AIBaseURL, cfg.AIAPIKey, cfg.AIModel, cfg.AITimeout)
-	engine := review.NewEngine(gl, ai, cfg.MaxDiffLines)
+	registry := skills.New(cfg.SkillsEnabled, cfg.SkillsCacheDir, cfg.SkillsTimeout, cfg.SkillsMaxRunes)
+	registry.StartPeriodic(context.Background(), 24*time.Hour)
+	engine := review.NewEngine(gl, ai, cfg.MaxDiffLines, registry)
 
 	if err := server.Start(cfg, server.New(cfg, engine)); err != nil {
 		log.Fatalf("服务退出: %v", err)

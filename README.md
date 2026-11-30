@@ -8,6 +8,7 @@
 GitLab MR 事件 → POST /webhook/gitlab（校验 Secret Token）
               → 拉取 MR changes / notes / CI 状态
               → 静态检查（确定性规则） + AI 审查（OpenAI 兼容接口）
+              → 按变更语言自动注入 Skill 指导（安全/Go/TypeScript）
               → 校验 AI 给出的文件/行号（拒绝臆造位置）
               → 写回 1 条总结讨论 + N 条独立行内 thread
 ```
@@ -19,6 +20,7 @@ GitLab MR 事件 → POST /webhook/gitlab（校验 Secret Token）
 - **只信真实 diff**：AI 给出的 `file/line` 必须在新增行中真实存在，否则降级为普通讨论，不会把评论挂到错误的代码行上。
 - **安全边界**：Webhook 强制校验 `X-Gitlab-Token`（常量时间比较）；Draft/WIP、非 MR 事件、非白名单项目直接跳过。
 - **失败降级**：AI 不可用或返回非法 JSON 时，仍输出静态检查结果，并在总结中说明 AI 不可用。
+- **技能驱动**：启动时从官方仓库同步 SKILL.md 到内存（24 小时刷新），按 diff 语言选择通用安全 + Go/TypeScript 技能注入提示词；离线时用内置摘要或磁盘缓存兜底。
 
 ### 静态检查覆盖
 
@@ -49,6 +51,9 @@ GitLab MR 事件 → POST /webhook/gitlab（校验 Secret Token）
 | `RF_AI_API_KEY` | 否 | 为空则只跑静态检查 |
 | `RF_AI_MODEL` | 否 | 默认 `gpt-4o-mini` |
 | `RF_AI_ENABLED` | 否 | `false` 可临时关闭 AI |
+| `RF_SKILLS_ENABLED` | 否 | 默认 `true`；设为 `false` 则不注入技能 |
+| `RF_SKILLS_CACHE_DIR` | 否 | SKILL.md 磁盘缓存目录，默认系统临时目录下的 `reviewflow-skills` |
+| `RF_SKILLS_TIMEOUT` / `RF_SKILLS_MAX_RUNES` | 否 | 默认 15s / 12000（技能提示词预算） |
 | `RF_MAX_DIFF_LINES` | 否 | 默认 400 |
 | `RF_HTTP_TIMEOUT` / `RF_AI_TIMEOUT` | 否 | 默认 30s / 90s |
 | `RF_PORT` | 否 | 默认 8080 |
@@ -93,6 +98,20 @@ GitLab 触发的事件中 `open` / `reopen` / `update` 会审查；`close` / `me
 }
 ```
 
+## 审查技能（Skills）
+
+服务启动时会同步以下技能内容，按变更文件后缀自动选择并注入 AI 的 system prompt（总结评论里会列出本次启用的技能）：
+
+| 技能 | 适用语言 | 来源 |
+| --- | --- | --- |
+| `security-best-practices` | 通用 | [openai/skills](https://github.com/openai/skills/tree/main/skills/.curated/security-best-practices) |
+| `security-review` | 通用 | [getsentry/skills](https://github.com/getsentry/skills/tree/main/skills/security-review)（基于 OWASP Cheat Sheet Series, CC BY-SA 4.0） |
+| `golang-security` | `.go` | [openai/skills golang security spec](https://github.com/openai/skills/blob/main/skills/.curated/security-best-practices/references/golang-general-backend-security.md) |
+| `code-review-typescript` | `.ts/.tsx/.js/.jsx/.vue` | [Exploration-labs/typescript-code-review](https://github.com/Exploration-labs/typescript-code-review) |
+| `security-review-javascript` | `.ts/.tsx/.js/.jsx/.vue` | [getsentry/skills javascript.md](https://github.com/getsentry/skills/blob/main/skills/security-review/languages/javascript.md) |
+
+规则：通用安全技能始终启用；Go 变更追加 `golang-security`；TS/JS 变更追加两个前端/TS 技能。每个技能按 `RF_SKILLS_MAX_RUNES` 平分预算截断，避免挤占 diff 上下文。技能内容只作为提示词上下文，不执行其中任何工具或命令；来源与许可说明见 [SOURCES.md](internal/skills/data/SOURCES.md)。
+
 ## 代码结构
 
 ```
@@ -103,6 +122,7 @@ internal/review/finding.go      分级与评论渲染
 internal/review/static.go       diff 行号解析与确定性规则
 internal/review/ai.go           AI 调用、JSON 容错、字段标准化
 internal/review/engine.go       审查编排、幂等、行号校验、总结渲染
+internal/skills/                技能同步/缓存/语言选择/提示词注入
 internal/server/server.go       Webhook HTTP 入口、来源校验、在途去重
 ```
 
@@ -112,7 +132,7 @@ internal/server/server.go       Webhook HTTP 入口、来源校验、在途去�
 go test ./...
 ```
 
-测试覆盖：diff 行号解析、描述/敏感信息/调试代码规则、AI JSON 容错与截断、行号幻觉降级、Webhook 鉴权与跳过逻辑、GitLab 客户端分页与项目路径转义、端到端的审查发帖与幂等。
+测试覆盖：diff 行号解析、描述/敏感信息/调试代码规则、AI JSON 容错与截断、行号幻觉降级、Webhook 鉴权与跳过逻辑、GitLab 客户端分页与项目路径转义、端到端的审查发帖与幂等、技能的语言选择/渲染/远端-缓存-兜底降级。
 
 ## 已知限制与后续方向
 
