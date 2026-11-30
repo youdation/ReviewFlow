@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"reviewflow/internal/gitlab"
+	"reviewflow/internal/provider"
 )
 
 // Stats 是 diff 的统计信息。
@@ -94,7 +94,7 @@ func ParseDiffLines(diff string) []DiffLine {
 	return out
 }
 
-func diffStats(mr *gitlab.MRDetail) Stats {
+func diffStats(mr *provider.ReviewTarget) Stats {
 	stats := Stats{Files: len(mr.Changes)}
 	for _, c := range mr.Changes {
 		if testFileRe.MatchString(c.NewPath) || testFileRe.MatchString(c.OldPath) {
@@ -129,7 +129,7 @@ func checkDescription(desc string) []string {
 }
 
 // RunStaticChecks 执行基于规则和 diff 的确定性检查。
-func RunStaticChecks(mr *gitlab.MRDetail, maxDiffLines int, ciStatus string) StaticResult {
+func RunStaticChecks(mr *provider.ReviewTarget, maxDiffLines int, ciStatus string) StaticResult {
 	result := StaticResult{Stats: diffStats(mr)}
 	total := result.Stats.Added + result.Stats.Deleted
 

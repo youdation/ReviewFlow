@@ -18,6 +18,11 @@ type Config struct {
 	WebhookSecret   string // GitLab Webhook Secret Token
 	AllowedProjects []string
 
+	GitHubToken         string // GitHub PAT（repo / pull_requests 权限）
+	GitHubBaseURL       string
+	GitHubWebhookSecret string
+	GitHubEnabled       bool
+
 	AIBaseURL string // OpenAI 兼容的 /v1 地址
 	AIAPIKey  string
 	AIModel   string
@@ -40,12 +45,18 @@ func Load() (Config, error) {
 		GitLabBaseURL: strings.TrimRight(envDefault("RF_GITLAB_BASE_URL", "https://gitlab.com/api/v4"), "/"),
 		GitLabToken:   os.Getenv("RF_GITLAB_TOKEN"),
 		WebhookSecret: os.Getenv("RF_WEBHOOK_SECRET"),
-		AIBaseURL:     strings.TrimRight(envDefault("RF_AI_BASE_URL", "https://api.openai.com/v1"), "/"),
-		AIAPIKey:      os.Getenv("RF_AI_API_KEY"),
-		AIModel:       envDefault("RF_AI_MODEL", "gpt-4o-mini"),
-		MaxDiffLines:  envInt("RF_MAX_DIFF_LINES", 400),
-		HTTPTimeout:   envDuration("RF_HTTP_TIMEOUT", 30*time.Second),
-		AITimeout:     envDuration("RF_AI_TIMEOUT", 90*time.Second),
+
+		GitHubToken:         os.Getenv("RF_GITHUB_TOKEN"),
+		GitHubBaseURL:       strings.TrimRight(envDefault("RF_GITHUB_BASE_URL", "https://api.github.com"), "/"),
+		GitHubWebhookSecret: os.Getenv("RF_GITHUB_WEBHOOK_SECRET"),
+		GitHubEnabled:       os.Getenv("RF_GITHUB_TOKEN") != "",
+
+		AIBaseURL:    strings.TrimRight(envDefault("RF_AI_BASE_URL", "https://api.openai.com/v1"), "/"),
+		AIAPIKey:     os.Getenv("RF_AI_API_KEY"),
+		AIModel:      envDefault("RF_AI_MODEL", "gpt-4o-mini"),
+		MaxDiffLines: envInt("RF_MAX_DIFF_LINES", 400),
+		HTTPTimeout:  envDuration("RF_HTTP_TIMEOUT", 30*time.Second),
+		AITimeout:    envDuration("RF_AI_TIMEOUT", 90*time.Second),
 
 		SkillsEnabled:  envBool("RF_SKILLS_ENABLED", true),
 		SkillsCacheDir: strings.TrimSpace(os.Getenv("RF_SKILLS_CACHE_DIR")),
@@ -80,6 +91,9 @@ func (c Config) Validate() error {
 	if c.WebhookSecret == "" {
 		return fmt.Errorf("缺少 RF_WEBHOOK_SECRET（Webhook 必须校验来源）")
 	}
+	if c.GitHubEnabled && c.GitHubWebhookSecret == "" {
+		return fmt.Errorf("启用 GitHub 时必须设置 RF_GITHUB_WEBHOOK_SECRET")
+	}
 	if c.MaxDiffLines <= 0 {
 		return fmt.Errorf("RF_MAX_DIFF_LINES 必须大于 0")
 	}
@@ -91,6 +105,7 @@ func (c Config) Validate() error {
 	}
 	for name, raw := range map[string]string{
 		"RF_GITLAB_BASE_URL": c.GitLabBaseURL,
+		"RF_GITHUB_BASE_URL": c.GitHubBaseURL,
 		"RF_AI_BASE_URL":     c.AIBaseURL,
 	} {
 		u, err := url.ParseRequestURI(raw)

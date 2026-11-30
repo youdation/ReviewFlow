@@ -3,7 +3,7 @@ package review
 import (
 	"testing"
 
-	"reviewflow/internal/gitlab"
+	"reviewflow/internal/provider"
 )
 
 func TestParseDiffLines(t *testing.T) {
@@ -34,9 +34,9 @@ func TestCheckDescription(t *testing.T) {
 }
 
 func TestRunStaticChecks(t *testing.T) {
-	mr := &gitlab.MRDetail{
+	mr := &provider.ReviewTarget{
 		Description: "Why: 修复 bug。 What: 改了逻辑。",
-		Changes: []gitlab.Change{
+		Changes: []provider.Change{
 			{
 				NewPath: "main.go",
 				Diff:    "--- a/main.go\n+++ b/main.go\n@@ -1,0 +1,2 @@\n+password := \"supersecret123\"\n+console.log(\"x\")\n",

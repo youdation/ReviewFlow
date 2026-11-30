@@ -39,3 +39,13 @@ func TestValidateRequiresSecret(t *testing.T) {
 		t.Fatal("缺少 Webhook secret 应报错")
 	}
 }
+
+func TestValidateGitHubRequiresSecret(t *testing.T) {
+	t.Setenv("RF_GITLAB_TOKEN", "tok")
+	t.Setenv("RF_WEBHOOK_SECRET", "sec")
+	t.Setenv("RF_GITHUB_TOKEN", "ghp_tok")
+	t.Setenv("RF_GITHUB_WEBHOOK_SECRET", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("启用 GitHub 但缺少 Webhook secret 应报错")
+	}
+}

@@ -1,24 +1,26 @@
-# ReviewFlow · AI 自动 MR 审查助手
+# ReviewFlow · AI 自动代码检视助手
 
-针对「人工检视 MR 费时、考虑不够完善」，用 **GitLab Webhook + 静态 Checklist + AI** 自动完成第一遍审查：把 200–400 行最佳实践（描述完整性、变更量、测试、CI、调试代码、敏感信息、边界与安全等）落到可执行的规则与分级评论中，人工 reviewer 只需聚焦真正需要决策的问题。
+针对「人工检视 MR/PR 费时、考虑不够完善」，用 **Webhook + 静态 Checklist + Skills + AI** 自动完成第一遍审查，同时支持 **GitLab MR** 与 **GitHub PR**：把 200–400 行最佳实践（描述完整性、变更量、测试、CI、调试代码、敏感信息、边界与安全等）落到可执行的规则与分级评论中，人工 reviewer 只需聚焦真正需要决策的问题。
 
 ## 工作方式
 
 ```
 GitLab MR 事件 → POST /webhook/gitlab（校验 Secret Token）
-              → 拉取 MR changes / notes / CI 状态
+GitHub PR 事件 → POST /webhook/github（校验 X-Hub-Signature-256）
+              ↓
+              → Provider 抽象层拉取 diff / notes / CI 状态
               → 静态检查（确定性规则） + AI 审查（OpenAI 兼容接口）
               → 按变更语言自动注入 Skill 指导（安全/Go/TypeScript）
               → 校验 AI 给出的文件/行号（拒绝臆造位置）
-              → 写回 1 条总结讨论 + N 条独立行内 thread
+              → 写回 1 条总结评论 + N 条独立行内评论
 ```
 
 设计要点：
 
 - **分级评论**：`BLOCKER` / `SUGGESTION` / `NIT` / `Question`，与团队实践中的前缀一致；每个问题单独 thread，便于逐条 resolve。
-- **幂等**：用 `<!-- reviewflow:review:<head sha> -->` 标记总结；同一 commit 重复触发不会重复发帖。Webhook 处理异步执行并做在途去重，避免 GitLab 超时重试造成重复审查。
+- **幂等**：用 `<!-- reviewflow:review:<head sha> -->` 标记总结；同一 commit 重复触发不会重复发帖。Webhook 处理异步执行并做在途去重，避免 GitLab/GitHub 超时重试造成重复审查。
 - **只信真实 diff**：AI 给出的 `file/line` 必须在新增行中真实存在，否则降级为普通讨论，不会把评论挂到错误的代码行上。
-- **安全边界**：Webhook 强制校验 `X-Gitlab-Token`（常量时间比较）；Draft/WIP、非 MR 事件、非白名单项目直接跳过。
+- **安全边界**：GitLab 校验 `X-Gitlab-Token`（常量时间比较），GitHub 校验 `X-Hub-Signature-256`（HMAC-SHA256）；Draft/WIP、无关事件、非白名单项目直接跳过。
 - **失败降级**：AI 不可用或返回非法 JSON 时，仍输出静态检查结果，并在总结中说明 AI 不可用。
 - **技能驱动**：启动时从官方仓库同步 SKILL.md 到内存（24 小时刷新），按 diff 语言选择通用安全 + Go/TypeScript 技能注入提示词；离线时用内置摘要或磁盘缓存兜底。
 
@@ -46,7 +48,10 @@ GitLab MR 事件 → POST /webhook/gitlab（校验 Secret Token）
 | `RF_GITLAB_TOKEN` | 是 | 具备 `api` scope 的 PAT / Project Access Token，需有 MR 评论权限 |
 | `RF_WEBHOOK_SECRET` | 是 | 与 GitLab Webhook 中填写的 Secret Token 一致 |
 | `RF_GITLAB_BASE_URL` | 否 | 自托管示例 `https://gitlab.example.com/api/v4`，默认 `https://gitlab.com/api/v4` |
-| `RF_ALLOWED_PROJECTS` | 否 | 逗号分隔的数字 ID 或 `group/project`，为空表示不限制 |
+| `RF_ALLOWED_PROJECTS` | 否 | 逗号分隔的 GitLab 数字 ID / `group/project` 或 GitHub `owner/repo`，为空表示不限制 |
+| `RF_GITHUB_TOKEN` | 否 | GitHub PAT（需 PR 评论权限）；设置后启用 GitHub 审查 |
+| `RF_GITHUB_WEBHOOK_SECRET` | 启用 GitHub 时必填 | 与 GitHub Webhook 的 Secret 一致 |
+| `RF_GITHUB_BASE_URL` | 否 | GitHub API 地址，默认 `https://api.github.com`（Enterprise 改成 `https://ghe.example.com/api/v3`） |
 | `RF_AI_BASE_URL` | 否 | OpenAI 兼容地址，默认 `https://api.openai.com/v1` |
 | `RF_AI_API_KEY` | 否 | 为空则只跑静态检查 |
 | `RF_AI_MODEL` | 否 | 默认 `gpt-4o-mini` |
@@ -77,6 +82,17 @@ go build -o reviewflow ./cmd/reviewflow
 - 建议把 Webhook 超时设为大于 `RF_AI_TIMEOUT`（因为审查是异步的，其实不太依赖该值）
 
 GitLab 触发的事件中 `open` / `reopen` / `update` 会审查；`close` / `merge` / `approved` 及 Draft MR 会跳过。
+
+### 4. 配置 GitHub Webhook
+
+先设置 `RF_GITHUB_TOKEN` 与 `RF_GITHUB_WEBHOOK_SECRET`，然后在仓库 **Settings → Webhooks → Add webhook** 添加：
+
+- Payload URL：`http://<your-host>:8080/webhook/github`
+- Content type：`application/json`
+- Secret：与 `RF_GITHUB_WEBHOOK_SECRET` 一致
+- Events：勾选 **Pull requests**
+
+GitHub 事件中 `opened` / `reopened` / `synchronize` / `ready_for_review` 会审查；`closed` / `labeled` / `edited` 及 Draft PR 会跳过。行内评论通过 `pulls/{n}/comments` 写入（commit_id + path + line + side=RIGHT），总结评论通过 `issues/{n}/comments` 写入。GitHub Actions 的检查结果会合并进 CI 状态。
 
 ## AI 接口约定
 
@@ -117,7 +133,9 @@ GitLab 触发的事件中 `open` / `reopen` / `update` 会审查；`close` / `me
 ```
 cmd/reviewflow/main.go          入口
 internal/config/                环境变量配置与校验
-internal/gitlab/                GitLab API 客户端、Webhook 数据结构
+internal/provider/              平台无关模型与 Provider 接口
+internal/gitlab/                GitLab API 客户端、Webhook 数据结构、Provider 实现
+internal/github/                GitHub PR 客户端、签名校验、Provider 实现
 internal/review/finding.go      分级与评论渲染
 internal/review/static.go       diff 行号解析与确定性规则
 internal/review/ai.go           AI 调用、JSON 容错、字段标准化
@@ -132,11 +150,12 @@ internal/server/server.go       Webhook HTTP 入口、来源校验、在途去�
 go test ./...
 ```
 
-测试覆盖：diff 行号解析、描述/敏感信息/调试代码规则、AI JSON 容错与截断、行号幻觉降级、Webhook 鉴权与跳过逻辑、GitLab 客户端分页与项目路径转义、端到端的审查发帖与幂等、技能的语言选择/渲染/远端-缓存-兜底降级。
+测试覆盖：diff 行号解析、描述/敏感信息/调试代码规则、AI JSON 容错与截断、行号幻觉降级、两个平台的 Webhook 鉴权与跳过逻辑、GitLab 客户端分页与项目路径转义、GitHub 客户端 Fetch/Status/Notes/Post 与签名校验、端到端的审查发帖与幂等（含 GitHub 行内位置）、技能的语言选择/渲染/远端-缓存-兜底降级。
 
 ## 已知限制与后续方向
 
 - 敏感信息与调试代码是**正则启发式**，存在误报/漏报；BLOCKER 建议人工确认后再阻止合并。
-- 目前不执行自动 Approve / Request Changes，只发表评论；合并决定仍由人负责。
+- 目前不执行自动 Approve / Request Changes，只发表评论；合并决定仍由人负责。GitHub 端不会自动 resolve review thread，也不会提交 review 结论。
+- GitHub 的 check runs 需要 PAT 具备相应读取权限；取不到时只使用 commit status，结果可能显示为 `unknown`。
 - 静态规则内置在代码中；如需团队可配置 checklist，可下一步抽成配置文件。
 - AI 只看到 diff 与描述，不读取仓库全文；跨文件语义问题可能需要补充上下文检索。

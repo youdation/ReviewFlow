@@ -7,67 +7,69 @@ import (
 	"log"
 	"strings"
 
-	"reviewflow/internal/gitlab"
+	"reviewflow/internal/provider"
 	"reviewflow/internal/skills"
 )
 
-// Engine 编排一次 MR 审查：拉取 diff → 静态检查 + AI → 写回 GitLab。
+// Engine 编排一次审查：拉取 diff → 静态检查 + 技能 + AI → 写回平台。
 type Engine struct {
-	gl           *gitlab.Client
+	providers    map[string]provider.Provider
 	ai           *AIClient
 	maxDiffLines int
 	skills       *skills.Registry
 }
 
-// NewEngine 创建审查引擎。
-func NewEngine(gl *gitlab.Client, ai *AIClient, maxDiffLines int, skillRegistry *skills.Registry) *Engine {
-	return &Engine{gl: gl, ai: ai, maxDiffLines: maxDiffLines, skills: skillRegistry}
+// NewEngine 创建审查引擎，providers 以平台名（gitlab / github）为键。
+func NewEngine(providers map[string]provider.Provider, ai *AIClient, maxDiffLines int, skillRegistry *skills.Registry) *Engine {
+	return &Engine{providers: providers, ai: ai, maxDiffLines: maxDiffLines, skills: skillRegistry}
 }
 
-// ReviewMR 审查指定 MR。重复对同一 commit 触发时会跳过，保证幂等。
-func (e *Engine) ReviewMR(ctx context.Context, project string, iid int) error {
-	mr, err := e.gl.GetMR(ctx, project, iid)
-	if err != nil {
-		return fmt.Errorf("获取 MR !%d 失败: %w", iid, err)
+// Review 审查指定平台的 MR/PR。同一 commit 重复触发会跳过，保证幂等。
+func (e *Engine) Review(ctx context.Context, platform string, ref provider.Ref) error {
+	p, ok := e.providers[platform]
+	if !ok {
+		return fmt.Errorf("未知平台 %q", platform)
 	}
-	if mr.Draft || mr.WorkInProgress {
-		log.Printf("[reviewflow] MR !%d 是 Draft/WIP，跳过自动审查", iid)
+
+	target, err := p.Fetch(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("获取 %s %s#%d 失败: %w", platform, ref.Project, ref.Number, err)
+	}
+	if target.Draft {
+		log.Printf("[reviewflow] %s %s#%d 是 Draft，跳过自动审查", platform, ref.Project, ref.Number)
 		return nil
 	}
 
-	sha := mr.DiffRefs.HeadSHA
+	sha := target.Key
 	if sha == "" {
-		sha = mr.SHA
-	}
-	if sha == "" {
-		sha = fallbackSHA(mr)
+		sha = fallbackSHA(target)
 	}
 	marker := fmt.Sprintf("<!-- reviewflow:review:%s -->", sha)
 
-	notes, err := e.gl.ListNotes(ctx, project, iid)
+	bodies, err := p.NoteBodies(ctx, ref)
 	if err != nil {
-		log.Printf("[reviewflow] 获取 MR !%d 评论失败，跳过幂等检查: %v", iid, err)
+		log.Printf("[reviewflow] 获取 %s %s#%d 评论失败，跳过幂等检查: %v", platform, ref.Project, ref.Number, err)
 	} else {
-		for _, n := range notes {
-			if !n.System && strings.Contains(n.Body, marker) {
-				log.Printf("[reviewflow] MR !%d (sha=%s) 已审查过，跳过", iid, sha)
+		for _, body := range bodies {
+			if strings.Contains(body, marker) {
+				log.Printf("[reviewflow] %s %s#%d (sha=%s) 已审查过，跳过", platform, ref.Project, ref.Number, sha)
 				return nil
 			}
 		}
 	}
 
 	ciStatus := "unknown"
-	if status, err := e.gl.CommitStatus(ctx, project, sha); err != nil {
+	if status, err := p.Status(ctx, ref, target.HeadSHA); err != nil {
 		log.Printf("[reviewflow] 获取 CI 状态失败: %v", err)
 	} else {
 		ciStatus = status
 	}
 
-	staticResult := RunStaticChecks(mr, e.maxDiffLines, ciStatus)
+	staticResult := RunStaticChecks(target, e.maxDiffLines, ciStatus)
 	findings := append([]Finding(nil), staticResult.Findings...)
 
-	paths := make([]string, 0, len(mr.Changes))
-	for _, c := range mr.Changes {
+	paths := make([]string, 0, len(target.Changes))
+	for _, c := range target.Changes {
 		paths = append(paths, c.NewPath)
 	}
 	skillPrompt, skillNames := e.selectSkills(paths)
@@ -81,12 +83,12 @@ func (e *Engine) ReviewMR(ctx context.Context, project string, iid int) error {
 			}
 		}
 		var diff strings.Builder
-		for _, c := range mr.Changes {
+		for _, c := range target.Changes {
 			fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n%s\n", c.OldPath, c.NewPath, c.Diff)
 		}
 		result, err := e.ai.Review(ctx, AIInput{
-			Title:       mr.Title,
-			Description: mr.Description,
+			Title:       target.Title,
+			Description: target.Description,
 			Diff:        diff.String(),
 			StaticNotes: notes,
 			Skills:      skillPrompt,
@@ -101,24 +103,23 @@ func (e *Engine) ReviewMR(ctx context.Context, project string, iid int) error {
 	}
 
 	findings = dedupeFindings(findings)
-	validateLines(findings, mr.Changes)
+	validateLines(findings, target.Changes)
 
 	summaryBody := renderSummary(staticResult, aiSummary, findings, skillNames, marker)
-	if err := e.gl.CreateDiscussion(ctx, project, iid, summaryBody, nil); err != nil {
+	if err := p.Post(ctx, ref, summaryBody, nil); err != nil {
 		return fmt.Errorf("发布审查总结失败: %w", err)
 	}
 
 	var errs []string
 	for _, f := range findings {
-		position := positionFor(f, mr.DiffRefs)
-		if err := e.gl.CreateDiscussion(ctx, project, iid, f.Body(), position); err != nil {
+		if err := p.Post(ctx, ref, f.Body(), positionFor(f, target)); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", f.Title, err))
 		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("部分评论发布失败: %s", strings.Join(errs, "; "))
 	}
-	log.Printf("[reviewflow] MR !%d 审查完成：%d 条意见", iid, len(findings))
+	log.Printf("[reviewflow] %s %s#%d 审查完成：%d 条意见", platform, ref.Project, ref.Number, len(findings))
 	return nil
 }
 
@@ -132,7 +133,7 @@ func (e *Engine) selectSkills(paths []string) (string, []string) {
 }
 
 // validateLines 丢弃模型臆造的行号：只有 diff 中真实新增的 (文件, 行号) 才允许行内评论。
-func validateLines(findings []Finding, changes []gitlab.Change) {
+func validateLines(findings []Finding, changes []provider.Change) {
 	valid := make(map[string]bool)
 	for _, c := range changes {
 		for _, l := range ParseDiffLines(c.Diff) {
@@ -150,17 +151,22 @@ func validateLines(findings []Finding, changes []gitlab.Change) {
 	}
 }
 
-func positionFor(f Finding, refs gitlab.DiffRefs) *gitlab.Position {
-	if f.File == "" || f.Line <= 0 || refs.BaseSHA == "" || refs.HeadSHA == "" || refs.StartSHA == "" {
+// positionFor 同时填充 GitLab 与 GitHub 的位置字段，由各 Provider 取用所需部分。
+func positionFor(f Finding, target *provider.ReviewTarget) *provider.Position {
+	if f.File == "" || f.Line <= 0 {
 		return nil
 	}
-	return &gitlab.Position{
-		BaseSHA:      refs.BaseSHA,
-		HeadSHA:      refs.HeadSHA,
-		StartSHA:     refs.StartSHA,
+	return &provider.Position{
+		BaseSHA:      target.Refs.BaseSHA,
+		HeadSHA:      target.Refs.HeadSHA,
+		StartSHA:     target.Refs.StartSHA,
 		NewPath:      f.File,
 		NewLine:      f.Line,
 		PositionType: "text",
+		CommitID:     target.HeadSHA,
+		Path:         f.File,
+		Line:         f.Line,
+		Side:         "RIGHT",
 	}
 }
 
@@ -211,9 +217,9 @@ func renderSummary(result StaticResult, aiSummary string, findings []Finding, sk
 	return b.String()
 }
 
-func fallbackSHA(mr *gitlab.MRDetail) string {
+func fallbackSHA(target *provider.ReviewTarget) string {
 	h := sha256.New()
-	for _, c := range mr.Changes {
+	for _, c := range target.Changes {
 		fmt.Fprintf(h, "%s%s%s", c.OldPath, c.NewPath, c.Diff)
 	}
 	return fmt.Sprintf("diff-%x", h.Sum(nil)[:8])

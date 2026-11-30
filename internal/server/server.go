@@ -1,4 +1,4 @@
-// Package server 提供 GitLab Webhook HTTP 入口。
+// Package server 提供 GitLab MR 与 GitHub PR 的 Webhook HTTP 入口。
 package server
 
 import (
@@ -18,12 +18,14 @@ import (
 	"time"
 
 	"reviewflow/internal/config"
+	"reviewflow/internal/github"
 	"reviewflow/internal/gitlab"
+	"reviewflow/internal/provider"
 )
 
 // Reviewer 由 review.Engine 实现；接口便于测试。
 type Reviewer interface {
-	ReviewMR(ctx context.Context, project string, iid int) error
+	Review(ctx context.Context, platform string, ref provider.Ref) error
 }
 
 // Server 持有配置与审查引擎。
@@ -43,7 +45,8 @@ func New(cfg config.Config, reviewer Reviewer) *Server {
 // Handler 返回路由。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /webhook/gitlab", s.handleWebhook)
+	mux.HandleFunc("POST /webhook/gitlab", s.handleGitLab)
+	mux.HandleFunc("POST /webhook/github", s.handleGitHub)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
@@ -51,7 +54,7 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGitLab(w http.ResponseWriter, r *http.Request) {
 	// 来源校验：Secret Token 不匹配就不解析 body。
 	token := r.Header.Get("X-Gitlab-Token")
 	if subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.WebhookSecret)) != 1 {
@@ -64,8 +67,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var event gitlab.MRWebhookEvent
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
-	if err := decoder.Decode(&event); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&event); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -73,11 +75,9 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid merge request payload", http.StatusBadRequest)
 		return
 	}
-
 	switch strings.ToLower(event.ObjectAttributes.Action) {
 	case "open", "reopen", "update", "":
 	default:
-		// close / merge / approved 等事件不需要审查。
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
@@ -85,15 +85,61 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	if !s.projectAllowed(event) {
+	project := strconv.Itoa(event.Project.ID)
+	if !s.projectAllowed(project) && !s.projectAllowed(event.Project.PathWithNamespace) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
 
-	project := strconv.Itoa(event.Project.ID)
-	iid := event.ObjectAttributes.IID
-	key := fmt.Sprintf("%s:%d:%s", project, iid, event.LastCommit.ID)
+	ref := provider.Ref{Project: project, Number: event.ObjectAttributes.IID}
+	key := fmt.Sprintf("gitlab:%s:%d:%s", project, ref.Number, event.LastCommit.ID)
+	s.startReview(w, key, "gitlab", ref)
+}
 
+func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.GitHubEnabled || s.cfg.GitHubWebhookSecret == "" {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	if err != nil {
+		http.Error(w, "invalid body", http.StatusBadRequest)
+		return
+	}
+	if !github.VerifySignature(s.cfg.GitHubWebhookSecret, body, r.Header.Get("X-Hub-Signature-256")) {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+	if r.Header.Get("X-GitHub-Event") != "pull_request" {
+		http.Error(w, "unsupported event", http.StatusBadRequest)
+		return
+	}
+
+	var event github.PRWebhookEvent
+	if err := json.Unmarshal(body, &event); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if event.Number == 0 || event.Repository.FullName == "" {
+		http.Error(w, "invalid pull request payload", http.StatusBadRequest)
+		return
+	}
+	if !github.ShouldReview(event.Action) || event.PullRequest.Draft {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if !s.projectAllowed(event.Repository.FullName) {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	ref := provider.Ref{Project: event.Repository.FullName, Number: event.Number}
+	key := fmt.Sprintf("github:%s:%d:%s", ref.Project, ref.Number, event.PullRequest.Head.SHA)
+	s.startReview(w, key, "github", ref)
+}
+
+// startReview 做在途去重并异步执行审查，避免 Webhook 超时重试导致重复发帖。
+func (s *Server) startReview(w http.ResponseWriter, key, platform string, ref provider.Ref) {
 	s.mu.Lock()
 	if s.inFlight[key] {
 		s.mu.Unlock()
@@ -103,7 +149,6 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	s.inFlight[key] = true
 	s.mu.Unlock()
 
-	// Webhook 通常有 10s 超时，AI 调用可能更久，因此异步处理。
 	w.WriteHeader(http.StatusAccepted)
 
 	go func() {
@@ -115,19 +160,18 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		timeout := s.cfg.AITimeout + 2*s.cfg.HTTPTimeout
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		if err := s.reviewer.ReviewMR(ctx, project, iid); err != nil {
-			log.Printf("[reviewflow] 审查 MR !%d 失败: %v", iid, err)
+		if err := s.reviewer.Review(ctx, platform, ref); err != nil {
+			log.Printf("[reviewflow] 审查 %s %s#%d 失败: %v", platform, ref.Project, ref.Number, err)
 		}
 	}()
 }
 
-func (s *Server) projectAllowed(event gitlab.MRWebhookEvent) bool {
+func (s *Server) projectAllowed(project string) bool {
 	if len(s.cfg.AllowedProjects) == 0 {
 		return true
 	}
-	id := strconv.Itoa(event.Project.ID)
 	for _, allowed := range s.cfg.AllowedProjects {
-		if allowed == id || allowed == event.Project.PathWithNamespace {
+		if allowed == project {
 			return true
 		}
 	}
@@ -144,7 +188,7 @@ func Start(cfg config.Config, srv *Server) error {
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpServer.ListenAndServe() }()
-	log.Printf("[reviewflow] 已启动，监听 :%s，Webhook 地址 POST /webhook/gitlab", cfg.Port)
+	log.Printf("[reviewflow] 已启动，监听 :%s；Webhook: POST /webhook/gitlab, POST /webhook/github", cfg.Port)
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

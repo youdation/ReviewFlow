@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"reviewflow/internal/gitlab"
+	"reviewflow/internal/provider"
 	"reviewflow/internal/skills"
 )
 
@@ -67,14 +68,14 @@ func TestReviewMRPostsSummaryAndInlineFindings(t *testing.T) {
 	aiSrv := fakeAI(t)
 
 	engine := NewEngine(
-		gitlab.NewClient(glSrv.URL+"/api/v4", "token", 5*time.Second),
+		map[string]provider.Provider{"gitlab": gitlab.NewClient(glSrv.URL+"/api/v4", "token", 5*time.Second)},
 		NewAIClient(aiSrv.URL, "key", "test-model", 5*time.Second),
 		400,
 		skills.New(true, t.TempDir(), time.Second, 6000),
 	)
 
-	if err := engine.ReviewMR(context.Background(), "42", 7); err != nil {
-		t.Fatalf("ReviewMR 失败: %v", err)
+	if err := engine.Review(context.Background(), "gitlab", provider.Ref{Project: "42", Number: 7}); err != nil {
+		t.Fatalf("Review 失败: %v", err)
 	}
 
 	// 1 条总结 + 2 条静态意见 + 1 条 AI 意见。
@@ -105,14 +106,80 @@ func TestReviewMRPostsSummaryAndInlineFindings(t *testing.T) {
 	}
 }
 
+type fakeProvider struct {
+	target *provider.ReviewTarget
+	posted []struct {
+		body     string
+		position *provider.Position
+	}
+}
+
+func (f *fakeProvider) Name() string { return "github" }
+func (f *fakeProvider) Fetch(context.Context, provider.Ref) (*provider.ReviewTarget, error) {
+	return f.target, nil
+}
+func (f *fakeProvider) Status(context.Context, provider.Ref, string) (string, error) {
+	return "success", nil
+}
+func (f *fakeProvider) NoteBodies(context.Context, provider.Ref) ([]string, error) {
+	return nil, nil
+}
+func (f *fakeProvider) Post(_ context.Context, _ provider.Ref, body string, pos *provider.Position) error {
+	f.posted = append(f.posted, struct {
+		body     string
+		position *provider.Position
+	}{body, pos})
+	return nil
+}
+
+func TestReviewGitHubPR(t *testing.T) {
+	fp := &fakeProvider{target: &provider.ReviewTarget{
+		Key:         "headsha",
+		HeadSHA:     "headsha",
+		Title:       "修复登录",
+		Description: "Why: 修复 bug。\nWhat: 改了逻辑。\nHow to test: 重新登录。关联 #12",
+		Refs:        provider.DiffRefs{BaseSHA: "basesha", HeadSHA: "headsha", StartSHA: "basesha"},
+		Changes: []provider.Change{{
+			OldPath: "main.go",
+			NewPath: "main.go",
+			Diff:    "--- a/main.go\n+++ b/main.go\n@@ -1,0 +1,2 @@\n+console.log(\"x\")\n+return nil\n",
+		}},
+	}}
+	engine := NewEngine(
+		map[string]provider.Provider{"github": fp},
+		NewAIClient(fakeAI(t).URL, "key", "test-model", 5*time.Second),
+		400,
+		skills.New(true, t.TempDir(), time.Second, 6000),
+	)
+
+	if err := engine.Review(context.Background(), "github", provider.Ref{Project: "acme/app", Number: 9}); err != nil {
+		t.Fatalf("Review 失败: %v", err)
+	}
+	if len(fp.posted) != 4 {
+		t.Fatalf("got %d posts, want 4", len(fp.posted))
+	}
+	for _, post := range fp.posted {
+		if strings.Contains(post.body, "疑似遗留调试代码") {
+			if post.position == nil || post.position.CommitID != "headsha" || post.position.Path != "main.go" || post.position.Line != 1 || post.position.Side != "RIGHT" {
+				t.Errorf("GitHub 行内位置错误: %+v", post.position)
+			}
+			return
+		}
+	}
+	t.Error("缺少调试代码行内意见")
+}
+
 func TestReviewMRIsIdempotent(t *testing.T) {
 	var posted []capturedDiscussion
 	notes := `[{"id":1,"body":"之前的结果 <!-- reviewflow:review:headsha -->","system":false}]`
 	glSrv := fakeGitLab(t, notes, &posted)
 
-	engine := NewEngine(gitlab.NewClient(glSrv.URL+"/api/v4", "token", 5*time.Second), nil, 400, skills.New(false, t.TempDir(), time.Second, 6000))
-	if err := engine.ReviewMR(context.Background(), "42", 7); err != nil {
-		t.Fatalf("ReviewMR 失败: %v", err)
+	engine := NewEngine(
+		map[string]provider.Provider{"gitlab": gitlab.NewClient(glSrv.URL+"/api/v4", "token", 5*time.Second)},
+		nil, 400, skills.New(false, t.TempDir(), time.Second, 6000),
+	)
+	if err := engine.Review(context.Background(), "gitlab", provider.Ref{Project: "42", Number: 7}); err != nil {
+		t.Fatalf("Review 失败: %v", err)
 	}
 	if len(posted) != 0 {
 		t.Fatalf("已审查过的 MR 不应重复发帖，got %d", len(posted))
