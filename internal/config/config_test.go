@@ -53,6 +53,13 @@ func TestAIBackend(t *testing.T) {
 		t.Fatalf("OpenCode 配置错误: %+v", c)
 	}
 
+	t.Setenv("RF_AI_BACKEND", "opencode-cli")
+	t.Setenv("RF_OPENCODE_MODEL", "opencode/hy4-flash-free")
+	c, err = Load()
+	if err != nil || !c.AIEnabled || c.OpenCodeModelRef != "opencode/hy4-flash-free" {
+		t.Fatalf("opencode-cli 配置错误: %+v, %v", c, err)
+	}
+
 	t.Setenv("RF_AI_BACKEND", "bad")
 	if _, err := Load(); err == nil {
 		t.Fatal("非法 AI 后端应报错")

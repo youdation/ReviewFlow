@@ -45,9 +45,14 @@ func main() {
 		OpenCodeVariant:    cfg.OpenCodeVariant,
 		OpenCodePassword:   cfg.OpenCodePassword,
 		OpenCodeAgent:      cfg.OpenCodeAgent,
+		OpenCodeCLI:        cfg.OpenCodeCLI,
+		OpenCodeModelRef:   cfg.OpenCodeModelRef,
 	})
-	if cfg.AIBackend == "opencode" {
-		log.Printf("AI 后端：OpenCode（%s，模型 %s/%s）", cfg.OpenCodeBaseURL, cfg.OpenCodeProviderID, cfg.OpenCodeModelID)
+	switch cfg.AIBackend {
+	case "opencode":
+		log.Printf("AI 后端：OpenCode HTTP（%s，模型 %s/%s）", cfg.OpenCodeBaseURL, cfg.OpenCodeProviderID, cfg.OpenCodeModelID)
+	case "opencode-cli":
+		log.Printf("AI 后端：本机 OpenCode CLI（模型 %s）", cfg.OpenCodeModelRef)
 	}
 	registry := skills.New(cfg.SkillsEnabled, cfg.SkillsCacheDir, cfg.SkillsTimeout, cfg.SkillsMaxRunes)
 	registry.StartPeriodic(context.Background(), 24*time.Hour)

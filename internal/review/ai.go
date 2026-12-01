@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,8 +27,9 @@ const (
 type Backend string
 
 const (
-	BackendOpenAI   Backend = "openai"
-	BackendOpenCode Backend = "opencode"
+	BackendOpenAI      Backend = "openai"
+	BackendOpenCode    Backend = "opencode"
+	BackendOpenCodeCLI Backend = "opencode-cli"
 )
 
 // Config 是 AI 客户端配置。opencode 后端复用 OpenCode 服务中已配置的模型与凭据，
@@ -45,6 +47,10 @@ type Config struct {
 	OpenCodeVariant    string
 	OpenCodePassword   string
 	OpenCodeAgent      string
+
+	// CLI 后端：本机 opencode 可执行文件路径（留空自动查找）与模型引用。
+	OpenCodeCLI      string
+	OpenCodeModelRef string
 }
 
 // AIClient 负责生成审查结果，支持 OpenAI 兼容接口与 OpenCode 服务。
@@ -86,7 +92,7 @@ func (c *AIClient) Enabled() bool {
 	if c == nil {
 		return false
 	}
-	if c.cfg.Backend == BackendOpenCode {
+	if c.cfg.Backend == BackendOpenCode || c.cfg.Backend == BackendOpenCodeCLI {
 		return true
 	}
 	return c.cfg.APIKey != ""
@@ -167,9 +173,12 @@ func (c *AIClient) Review(ctx context.Context, input AIInput) (*AIResult, error)
 
 	var raw string
 	var err error
-	if c.cfg.Backend == BackendOpenCode {
+	switch c.cfg.Backend {
+	case BackendOpenCode:
 		raw, err = c.generateOpenCode(ctx, system+"\n\n"+content.String())
-	} else {
+	case BackendOpenCodeCLI:
+		raw, err = c.generateOpenCodeCLI(ctx, system+"\n\n"+content.String())
+	default:
 		raw, err = c.generateOpenAI(ctx, system, content.String())
 	}
 	if err != nil {
@@ -220,6 +229,90 @@ func (c *AIClient) generateOpenAI(ctx context.Context, system, user string) (str
 		return "", fmt.Errorf("AI 响应中没有 choices")
 	}
 	return chat.Choices[0].Message.Content, nil
+}
+
+// generateOpenCodeCLI 直接调用本机 opencode run：提示词走 stdin，
+// 输出使用 --format json 的 JSONL 事件，提取其中的 text 片段。
+func (c *AIClient) generateOpenCodeCLI(ctx context.Context, prompt string) (string, error) {
+	exe := c.cfg.OpenCodeCLI
+	if exe == "" {
+		exe = findOpenCodeCLI()
+	}
+	if exe == "" {
+		return "", fmt.Errorf("找不到本机 opencode CLI，请设置 RF_OPENCODE_CLI 可执行文件路径")
+	}
+
+	args := []string{"run", "--format", "json", "--archived"}
+	if model := openCodeModelRef(c.cfg); model != "" {
+		args = append(args, "--model", model)
+	}
+	if c.cfg.OpenCodeAgent != "" {
+		args = append(args, "--agent", c.cfg.OpenCodeAgent)
+	}
+
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Stdin = strings.NewReader(prompt)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("opencode CLI 执行失败: %v: %s", err, clip(strings.TrimSpace(stderr.String()), 300))
+	}
+
+	text := parseOpenCodeCLIOutput(stdout.String())
+	if text == "" {
+		return "", fmt.Errorf("opencode CLI 未返回文本回复: %s", clip(strings.TrimSpace(stdout.String()), 300))
+	}
+	return text, nil
+}
+
+// findOpenCodeCLI 优先查找 Windows 的 .cmd shim，避免被执行策略拦截的 .ps1。
+func findOpenCodeCLI() string {
+	for _, name := range []string{"opencode.cmd", "opencode"} {
+		if path, err := exec.LookPath(name); err == nil {
+			return path
+		}
+	}
+	return ""
+}
+
+// openCodeModelRef 生成 provider/model#variant 引用。
+func openCodeModelRef(cfg Config) string {
+	if cfg.OpenCodeModelRef != "" {
+		return cfg.OpenCodeModelRef
+	}
+	if cfg.OpenCodeProviderID == "" || cfg.OpenCodeModelID == "" {
+		return ""
+	}
+	ref := cfg.OpenCodeProviderID + "/" + cfg.OpenCodeModelID
+	if cfg.OpenCodeVariant != "" {
+		ref += "#" + cfg.OpenCodeVariant
+	}
+	return ref
+}
+
+// parseOpenCodeCLIOutput 从 opencode run --format json 的 JSONL 输出中提取文本。
+func parseOpenCodeCLIOutput(output string) string {
+	var text strings.Builder
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var event struct {
+			Type string `json:"type"`
+			Part struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"part"`
+		}
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			continue
+		}
+		if event.Type == "text" && event.Part.Text != "" {
+			text.WriteString(event.Part.Text)
+		}
+	}
+	return text.String()
 }
 
 // generateOpenCode 通过 OpenCode 服务创建一个只读 plan session，

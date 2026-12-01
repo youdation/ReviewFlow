@@ -122,6 +122,31 @@ func TestOpenCodeBackend(t *testing.T) {
 	}
 }
 
+func TestOpenCodeCLIHelpers(t *testing.T) {
+	output := strings.Join([]string{
+		`{"type":"step_start","part":{"type":"step-start"}}`,
+		`{"type":"text","part":{"type":"text","text":"{\"summary\":\"ok\"}"}}`,
+		`{"type":"text","part":{"type":"text","text":"，已找到 1 个问题"}}`,
+		`{"type":"step_finish","part":{"type":"step-finish"}}`,
+	}, "\n")
+	if got := parseOpenCodeCLIOutput(output); got != `{"summary":"ok"}，已找到 1 个问题` {
+		t.Errorf("parseOpenCodeCLIOutput = %q", got)
+	}
+
+	cfg := Config{OpenCodeProviderID: "opencode", OpenCodeModelID: "hy4-flash-free"}
+	if got := openCodeModelRef(cfg); got != "opencode/hy4-flash-free" {
+		t.Errorf("model ref = %q", got)
+	}
+	cfg.OpenCodeVariant = "low"
+	if got := openCodeModelRef(cfg); got != "opencode/hy4-flash-free#low" {
+		t.Errorf("variant model ref = %q", got)
+	}
+	cfg.OpenCodeModelRef = "custom/model"
+	if got := openCodeModelRef(cfg); got != "custom/model" {
+		t.Errorf("explicit model ref = %q", got)
+	}
+}
+
 func TestReadServicePassword(t *testing.T) {
 	path := t.TempDir() + "/service.json"
 	if err := os.WriteFile(path, []byte(`{"password":"secret"}`), 0o600); err != nil {

@@ -35,6 +35,8 @@ type Config struct {
 	OpenCodeVariant    string
 	OpenCodePassword   string
 	OpenCodeAgent      string
+	OpenCodeCLI        string
+	OpenCodeModelRef   string
 
 	MaxDiffLines int
 	HTTPTimeout  time.Duration
@@ -70,6 +72,8 @@ func Load() (Config, error) {
 		OpenCodeVariant:    os.Getenv("RF_OPENCODE_VARIANT"),
 		OpenCodePassword:   os.Getenv("RF_OPENCODE_PASSWORD"),
 		OpenCodeAgent:      envDefault("RF_OPENCODE_AGENT", "plan"),
+		OpenCodeCLI:        strings.TrimSpace(os.Getenv("RF_OPENCODE_CLI")),
+		OpenCodeModelRef:   strings.TrimSpace(os.Getenv("RF_OPENCODE_MODEL")),
 
 		MaxDiffLines: envInt("RF_MAX_DIFF_LINES", 400),
 		HTTPTimeout:  envDuration("RF_HTTP_TIMEOUT", 30*time.Second),
@@ -82,7 +86,7 @@ func Load() (Config, error) {
 	}
 
 	// OpenAI 后端需要有 key；OpenCode 后端复用 OpenCode 自身凭据，无需 key。
-	c.AIEnabled = c.AIBackend == "opencode" || c.AIAPIKey != ""
+	c.AIEnabled = c.AIBackend == "opencode" || c.AIBackend == "opencode-cli" || c.AIAPIKey != ""
 	if raw, ok := os.LookupEnv("RF_AI_ENABLED"); ok {
 		enabled, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -108,8 +112,10 @@ func (c Config) Validate() error {
 	if c.WebhookSecret == "" {
 		return fmt.Errorf("缺少 RF_WEBHOOK_SECRET（Webhook 必须校验来源）")
 	}
-	if c.AIBackend != "openai" && c.AIBackend != "opencode" {
-		return fmt.Errorf("RF_AI_BACKEND 只能是 openai 或 opencode，实际为 %q", c.AIBackend)
+	switch c.AIBackend {
+	case "openai", "opencode", "opencode-cli":
+	default:
+		return fmt.Errorf("RF_AI_BACKEND 只能是 openai / opencode / opencode-cli，实际为 %q", c.AIBackend)
 	}
 	if c.GitHubEnabled && c.GitHubWebhookSecret == "" {
 		return fmt.Errorf("启用 GitHub 时必须设置 RF_GITHUB_WEBHOOK_SECRET")
