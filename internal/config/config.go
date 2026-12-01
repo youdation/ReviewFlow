@@ -27,6 +27,14 @@ type Config struct {
 	AIAPIKey  string
 	AIModel   string
 	AIEnabled bool
+	AIBackend string // openai（默认）或 opencode（复用 OpenCode 中配置的模型）
+
+	OpenCodeBaseURL    string
+	OpenCodeProviderID string
+	OpenCodeModelID    string
+	OpenCodeVariant    string
+	OpenCodePassword   string
+	OpenCodeAgent      string
 
 	MaxDiffLines int
 	HTTPTimeout  time.Duration
@@ -51,9 +59,18 @@ func Load() (Config, error) {
 		GitHubWebhookSecret: os.Getenv("RF_GITHUB_WEBHOOK_SECRET"),
 		GitHubEnabled:       os.Getenv("RF_GITHUB_TOKEN") != "",
 
-		AIBaseURL:    strings.TrimRight(envDefault("RF_AI_BASE_URL", "https://api.openai.com/v1"), "/"),
-		AIAPIKey:     os.Getenv("RF_AI_API_KEY"),
-		AIModel:      envDefault("RF_AI_MODEL", "gpt-4o-mini"),
+		AIBaseURL: strings.TrimRight(envDefault("RF_AI_BASE_URL", "https://api.openai.com/v1"), "/"),
+		AIAPIKey:  os.Getenv("RF_AI_API_KEY"),
+		AIModel:   envDefault("RF_AI_MODEL", "gpt-4o-mini"),
+		AIBackend: strings.ToLower(envDefault("RF_AI_BACKEND", "openai")),
+
+		OpenCodeBaseURL:    envDefault("RF_OPENCODE_BASE_URL", "http://127.0.0.1:4096"),
+		OpenCodeProviderID: envDefault("RF_OPENCODE_PROVIDER_ID", "opencode"),
+		OpenCodeModelID:    envDefault("RF_OPENCODE_MODEL_ID", "hy4-flash-free"),
+		OpenCodeVariant:    os.Getenv("RF_OPENCODE_VARIANT"),
+		OpenCodePassword:   os.Getenv("RF_OPENCODE_PASSWORD"),
+		OpenCodeAgent:      envDefault("RF_OPENCODE_AGENT", "plan"),
+
 		MaxDiffLines: envInt("RF_MAX_DIFF_LINES", 400),
 		HTTPTimeout:  envDuration("RF_HTTP_TIMEOUT", 30*time.Second),
 		AITimeout:    envDuration("RF_AI_TIMEOUT", 90*time.Second),
@@ -64,14 +81,14 @@ func Load() (Config, error) {
 		SkillsMaxRunes: envInt("RF_SKILLS_MAX_RUNES", 12000),
 	}
 
-	// 有 key 时默认开启 AI；显式设置 RF_AI_ENABLED=false 可只用静态检查。
-	c.AIEnabled = c.AIAPIKey != ""
+	// OpenAI 后端需要有 key；OpenCode 后端复用 OpenCode 自身凭据，无需 key。
+	c.AIEnabled = c.AIBackend == "opencode" || c.AIAPIKey != ""
 	if raw, ok := os.LookupEnv("RF_AI_ENABLED"); ok {
 		enabled, err := strconv.ParseBool(raw)
 		if err != nil {
 			return c, fmt.Errorf("RF_AI_ENABLED 必须是布尔值: %w", err)
 		}
-		c.AIEnabled = enabled && c.AIAPIKey != ""
+		c.AIEnabled = enabled && c.AIEnabled
 	}
 
 	for _, p := range strings.Split(os.Getenv("RF_ALLOWED_PROJECTS"), ",") {
@@ -91,6 +108,9 @@ func (c Config) Validate() error {
 	if c.WebhookSecret == "" {
 		return fmt.Errorf("缺少 RF_WEBHOOK_SECRET（Webhook 必须校验来源）")
 	}
+	if c.AIBackend != "openai" && c.AIBackend != "opencode" {
+		return fmt.Errorf("RF_AI_BACKEND 只能是 openai 或 opencode，实际为 %q", c.AIBackend)
+	}
 	if c.GitHubEnabled && c.GitHubWebhookSecret == "" {
 		return fmt.Errorf("启用 GitHub 时必须设置 RF_GITHUB_WEBHOOK_SECRET")
 	}
@@ -104,9 +124,10 @@ func (c Config) Validate() error {
 		return fmt.Errorf("RF_SKILLS_TIMEOUT / RF_SKILLS_MAX_RUNES 必须大于 0")
 	}
 	for name, raw := range map[string]string{
-		"RF_GITLAB_BASE_URL": c.GitLabBaseURL,
-		"RF_GITHUB_BASE_URL": c.GitHubBaseURL,
-		"RF_AI_BASE_URL":     c.AIBaseURL,
+		"RF_GITLAB_BASE_URL":   c.GitLabBaseURL,
+		"RF_GITHUB_BASE_URL":   c.GitHubBaseURL,
+		"RF_AI_BASE_URL":       c.AIBaseURL,
+		"RF_OPENCODE_BASE_URL": c.OpenCodeBaseURL,
 	} {
 		u, err := url.ParseRequestURI(raw)
 		if err != nil || u.Scheme == "" || u.Host == "" {

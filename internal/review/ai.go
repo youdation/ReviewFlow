@@ -3,10 +3,14 @@ package review
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -18,26 +22,75 @@ const (
 	maxFieldRunes  = 800
 )
 
-// AIClient 调用 OpenAI 兼容的 Chat Completions 接口。
+// Backend 是 AI 提供方类型。
+type Backend string
+
+const (
+	BackendOpenAI   Backend = "openai"
+	BackendOpenCode Backend = "opencode"
+)
+
+// Config 是 AI 客户端配置。opencode 后端复用 OpenCode 服务中已配置的模型与凭据，
+// 不需要单独的 API key。
+type Config struct {
+	Backend Backend
+	BaseURL string
+	APIKey  string
+	Model   string
+	Timeout time.Duration
+
+	OpenCodeBaseURL    string
+	OpenCodeProviderID string
+	OpenCodeModelID    string
+	OpenCodeVariant    string
+	OpenCodePassword   string
+	OpenCodeAgent      string
+}
+
+// AIClient 负责生成审查结果，支持 OpenAI 兼容接口与 OpenCode 服务。
 type AIClient struct {
-	baseURL string
-	apiKey  string
-	model   string
-	http    *http.Client
+	cfg  Config
+	http *http.Client
 }
 
-// NewAIClient 创建 AI 客户端；apiKey 为空时 Enabled() 返回 false。
-func NewAIClient(baseURL, apiKey, model string, timeout time.Duration) *AIClient {
-	return &AIClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		apiKey:  apiKey,
-		model:   model,
-		http:    &http.Client{Timeout: timeout},
+// NewClient 创建 AI 客户端。
+func NewClient(cfg Config) *AIClient {
+	if cfg.Backend == "" {
+		cfg.Backend = BackendOpenAI
 	}
+	if cfg.OpenCodeBaseURL == "" {
+		cfg.OpenCodeBaseURL = "http://127.0.0.1:4096"
+	}
+	if cfg.OpenCodeProviderID == "" {
+		cfg.OpenCodeProviderID = "opencode"
+	}
+	if cfg.OpenCodeAgent == "" {
+		cfg.OpenCodeAgent = "plan"
+	}
+	return &AIClient{cfg: cfg, http: &http.Client{Timeout: cfg.Timeout}}
 }
 
-// Enabled 报告是否配置了可用的 AI key。
-func (c *AIClient) Enabled() bool { return c != nil && c.apiKey != "" }
+// NewAIClient 是 OpenAI 兼容后端的便捷构造函数（保持旧调用方式）。
+func NewAIClient(baseURL, apiKey, model string, timeout time.Duration) *AIClient {
+	return NewClient(Config{
+		Backend: BackendOpenAI,
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+		Model:   model,
+		Timeout: timeout,
+	})
+}
+
+// Enabled 报告是否有可用的 AI 后端。
+func (c *AIClient) Enabled() bool {
+	if c == nil {
+		return false
+	}
+	if c.cfg.Backend == BackendOpenCode {
+		return true
+	}
+	return c.cfg.APIKey != ""
+}
 
 // AIInput 是发给模型的审查上下文。
 type AIInput struct {
@@ -72,7 +125,7 @@ type chatResponse struct {
 	} `json:"choices"`
 }
 
-const systemPrompt = `你是一名资深代码审查专家，按 GitLab MR 最佳实践审查代码变更。
+const systemPrompt = `你是一名资深代码审查专家，按 GitLab MR / GitHub PR 最佳实践审查代码变更。
 审查维度：正确性、安全性、可读性与命名、性能、可维护性、边界情况与异常处理、测试覆盖、文档/注释是否需要同步。
 分级规则（必须严格使用）：
 - BLOCKER：必须修复才能合并（逻辑错误、安全漏洞、数据丢失、破坏性变更、CI 失败）。
@@ -80,7 +133,7 @@ const systemPrompt = `你是一名资深代码审查专家，按 GitLab MR 最�
 - NIT：可选的小问题（风格、拼写、轻微冗余）。
 - Question：需要作者澄清的疑问。
 
-只输出合法 JSON，不要 markdown 代码块，不要任何额外解释。格式：
+只输出合法 JSON，不要 markdown 代码块，不要任何额外解释，也不要调用任何工具。格式：
 {"summary":"整体评价，1-3 句","findings":[{"severity":"SUGGESTION","title":"一句话标题","detail":"问题及其原因","file":"diff 中的新文件路径或空字符串","line":123,"suggestion":"具体修改建议或代码片段"}]}
 
 约束：
@@ -90,14 +143,14 @@ const systemPrompt = `你是一名资深代码审查专家，按 GitLab MR 最�
 4. 好的地方在 summary 中肯定，不要为凑数捏造问题。
 5. 不要重复以下已由确定性静态检查覆盖的问题：`
 
-// Review 调用模型并返回审查结果。
+// Review 调用配置的 AI 后端并返回标准化后的审查结果。
 func (c *AIClient) Review(ctx context.Context, input AIInput) (*AIResult, error) {
 	if !c.Enabled() {
 		return nil, fmt.Errorf("AI 未配置")
 	}
 
 	var content strings.Builder
-	fmt.Fprintf(&content, "MR 标题：%s\n\nMR 描述：\n%s\n\n", input.Title, input.Description)
+	fmt.Fprintf(&content, "MR/PR 标题：%s\n\n描述：\n%s\n\n", input.Title, input.Description)
 	if len(input.StaticNotes) > 0 {
 		content.WriteString("已覆盖的静态检查：\n- " + strings.Join(input.StaticNotes, "\n- ") + "\n\n")
 	}
@@ -111,52 +164,234 @@ func (c *AIClient) Review(ctx context.Context, input AIInput) (*AIResult, error)
 	if len(input.StaticNotes) > 0 {
 		system += "\n已由静态检查覆盖的问题（不要重复报告）：" + strings.Join(input.StaticNotes, "；")
 	}
+
+	var raw string
+	var err error
+	if c.cfg.Backend == BackendOpenCode {
+		raw, err = c.generateOpenCode(ctx, system+"\n\n"+content.String())
+	} else {
+		raw, err = c.generateOpenAI(ctx, system, content.String())
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parseAIResult(raw)
+}
+
+// generateOpenAI 调用 OpenAI 兼容的 Chat Completions 接口。
+func (c *AIClient) generateOpenAI(ctx context.Context, system, user string) (string, error) {
 	payload := map[string]any{
-		"model": c.model,
+		"model": c.cfg.Model,
 		"messages": []map[string]string{
 			{"role": "system", "content": system},
-			{"role": "user", "content": content.String()},
+			{"role": "user", "content": user},
 		},
 		"temperature": 0.1,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("编码 AI 请求失败: %w", err)
+		return "", fmt.Errorf("编码 AI 请求失败: %w", err)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(body))
+	target := strings.TrimRight(c.cfg.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("构造 AI 请求失败: %w", err)
+		return "", fmt.Errorf("构造 AI 请求失败: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("调用 AI 失败: %w", err)
+		return "", fmt.Errorf("调用 AI 失败: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return nil, fmt.Errorf("读取 AI 响应失败: %w", err)
+		return "", fmt.Errorf("读取 AI 响应失败: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("AI 返回 %d: %s", resp.StatusCode, clip(strings.TrimSpace(string(raw)), 300))
+		return "", fmt.Errorf("AI 返回 %d: %s", resp.StatusCode, clip(strings.TrimSpace(string(raw)), 300))
 	}
-
 	var chat chatResponse
 	if err := json.Unmarshal(raw, &chat); err != nil {
-		return nil, fmt.Errorf("解析 AI 响应失败: %w", err)
+		return "", fmt.Errorf("解析 AI 响应失败: %w", err)
 	}
 	if len(chat.Choices) == 0 {
-		return nil, fmt.Errorf("AI 响应中没有 choices")
+		return "", fmt.Errorf("AI 响应中没有 choices")
 	}
+	return chat.Choices[0].Message.Content, nil
+}
 
-	result, err := parseAIResult(chat.Choices[0].Message.Content)
+// generateOpenCode 通过 OpenCode 服务创建一个只读 plan session，
+// 使用 OpenCode 中配置的模型与凭据生成文本，结束后删除 session。
+func (c *AIClient) generateOpenCode(ctx context.Context, prompt string) (string, error) {
+	sessionID, err := c.ocCreateSession(ctx)
 	if err != nil {
+		return "", err
+	}
+	defer c.ocDeleteSession(sessionID)
+
+	if err := c.ocPrompt(ctx, sessionID, prompt); err != nil {
+		return "", err
+	}
+	if err := c.ocWait(ctx, sessionID); err != nil {
+		return "", err
+	}
+	msgs, err := c.ocMessages(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	for _, m := range msgs {
+		if m.Type != "assistant" {
+			continue
+		}
+		var text strings.Builder
+		for _, part := range m.Content {
+			if part.Type == "text" && part.Text != "" {
+				text.WriteString(part.Text)
+			}
+		}
+		if text.Len() > 0 {
+			return text.String(), nil
+		}
+	}
+	return "", fmt.Errorf("OpenCode 未返回文本回复")
+}
+
+type ocMessage struct {
+	Type    string `json:"type"`
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+}
+
+func (c *AIClient) ocCreateSession(ctx context.Context) (string, error) {
+	payload := map[string]any{"agent": c.cfg.OpenCodeAgent}
+	if c.cfg.OpenCodeProviderID != "" && c.cfg.OpenCodeModelID != "" {
+		model := map[string]string{
+			"providerID": c.cfg.OpenCodeProviderID,
+			"id":         c.cfg.OpenCodeModelID,
+		}
+		if c.cfg.OpenCodeVariant != "" {
+			model["variant"] = c.cfg.OpenCodeVariant
+		}
+		payload["model"] = model
+	}
+	var resp struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := c.ocRequest(ctx, http.MethodPost, "/api/session", payload, &resp); err != nil {
+		return "", err
+	}
+	if resp.Data.ID == "" {
+		return "", fmt.Errorf("OpenCode 创建 session 未返回 id")
+	}
+	return resp.Data.ID, nil
+}
+
+func (c *AIClient) ocPrompt(ctx context.Context, sessionID, text string) error {
+	path := "/api/session/" + url.PathEscape(sessionID) + "/prompt"
+	return c.ocRequest(ctx, http.MethodPost, path, map[string]string{"text": text}, nil)
+}
+
+func (c *AIClient) ocWait(ctx context.Context, sessionID string) error {
+	path := "/api/experimental/session/" + url.PathEscape(sessionID) + "/wait"
+	return c.ocRequest(ctx, http.MethodPost, path, nil, nil)
+}
+
+func (c *AIClient) ocMessages(ctx context.Context, sessionID string) ([]ocMessage, error) {
+	params := url.Values{"type": {"assistant"}, "order": {"desc"}, "limit": {"10"}}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/message?" + params.Encode()
+	var resp struct {
+		Data []ocMessage `json:"data"`
+	}
+	if err := c.ocRequest(ctx, http.MethodGet, path, nil, &resp); err != nil {
 		return nil, err
 	}
-	return result, nil
+	return resp.Data, nil
+}
+
+func (c *AIClient) ocDeleteSession(sessionID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	path := "/api/session/" + url.PathEscape(sessionID)
+	_ = c.ocRequest(ctx, http.MethodDelete, path, nil, nil)
+}
+
+// ocRequest 统一处理 OpenCode 服务的鉴权与响应。密码优先取配置，其次读取
+// ~/.config/opencode/service.json 或 OPENCODE_PASSWORD 环境变量。
+func (c *AIClient) ocRequest(ctx context.Context, method, path string, body, out any) error {
+	target := strings.TrimRight(c.cfg.OpenCodeBaseURL, "/") + path
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return fmt.Errorf("编码 OpenCode 请求失败: %w", err)
+		}
+		reader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return fmt.Errorf("构造 OpenCode 请求失败: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if password := c.ocPassword(); password != "" {
+		credential := base64.StdEncoding.EncodeToString([]byte("opencode:" + password))
+		req.Header.Set("Authorization", "Basic "+credential)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("请求 OpenCode 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return fmt.Errorf("读取 OpenCode 响应失败: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("OpenCode API %s %s 返回 %d: %s", method, path, resp.StatusCode, clip(strings.TrimSpace(string(raw)), 300))
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("解析 OpenCode 响应失败: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *AIClient) ocPassword() string {
+	if c.cfg.OpenCodePassword != "" {
+		return c.cfg.OpenCodePassword
+	}
+	if v := os.Getenv("OPENCODE_PASSWORD"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return readServicePassword(filepath.Join(home, ".config", "opencode", "service.json"))
+}
+
+func readServicePassword(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var file struct {
+		Password string `json:"password"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return ""
+	}
+	return file.Password
 }
 
 // parseAIResult 从模型输出中提取 JSON，容忍 ```json 代码块和前后说明文字。
@@ -172,7 +407,6 @@ func parseAIResult(content string) (*AIResult, error) {
 	if start < 0 || end <= start {
 		return nil, fmt.Errorf("AI 输出中未找到 JSON 对象")
 	}
-
 	var result AIResult
 	if err := json.Unmarshal([]byte(text[start:end+1]), &result); err != nil {
 		return nil, fmt.Errorf("解析 AI JSON 失败: %w", err)

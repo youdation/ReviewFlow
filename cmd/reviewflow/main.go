@@ -22,7 +22,7 @@ func main() {
 		log.Fatalf("配置错误: %v", err)
 	}
 	if !cfg.AIEnabled {
-		log.Printf("未配置 RF_AI_API_KEY 或已禁用 AI，仅执行静态检查")
+		log.Printf("AI 已禁用（OpenAI 后端缺少 key，或 RF_AI_ENABLED=false），仅执行静态检查")
 	}
 
 	providers := map[string]provider.Provider{
@@ -33,7 +33,22 @@ func main() {
 		log.Printf("GitHub PR 审查已启用：%s", cfg.GitHubBaseURL)
 	}
 
-	ai := review.NewAIClient(cfg.AIBaseURL, cfg.AIAPIKey, cfg.AIModel, cfg.AITimeout)
+	ai := review.NewClient(review.Config{
+		Backend:            review.Backend(cfg.AIBackend),
+		BaseURL:            cfg.AIBaseURL,
+		APIKey:             cfg.AIAPIKey,
+		Model:              cfg.AIModel,
+		Timeout:            cfg.AITimeout,
+		OpenCodeBaseURL:    cfg.OpenCodeBaseURL,
+		OpenCodeProviderID: cfg.OpenCodeProviderID,
+		OpenCodeModelID:    cfg.OpenCodeModelID,
+		OpenCodeVariant:    cfg.OpenCodeVariant,
+		OpenCodePassword:   cfg.OpenCodePassword,
+		OpenCodeAgent:      cfg.OpenCodeAgent,
+	})
+	if cfg.AIBackend == "opencode" {
+		log.Printf("AI 后端：OpenCode（%s，模型 %s/%s）", cfg.OpenCodeBaseURL, cfg.OpenCodeProviderID, cfg.OpenCodeModelID)
+	}
 	registry := skills.New(cfg.SkillsEnabled, cfg.SkillsCacheDir, cfg.SkillsTimeout, cfg.SkillsMaxRunes)
 	registry.StartPeriodic(context.Background(), 24*time.Hour)
 	engine := review.NewEngine(providers, ai, cfg.MaxDiffLines, registry)

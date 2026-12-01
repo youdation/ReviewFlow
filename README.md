@@ -52,10 +52,15 @@ GitHub PR 事件 → POST /webhook/github（校验 X-Hub-Signature-256）
 | `RF_GITHUB_TOKEN` | 否 | GitHub PAT（需 PR 评论权限）；设置后启用 GitHub 审查 |
 | `RF_GITHUB_WEBHOOK_SECRET` | 启用 GitHub 时必填 | 与 GitHub Webhook 的 Secret 一致 |
 | `RF_GITHUB_BASE_URL` | 否 | GitHub API 地址，默认 `https://api.github.com`（Enterprise 改成 `https://ghe.example.com/api/v3`） |
+| `RF_AI_BACKEND` | 否 | `openai`（默认）或 `opencode`；后者直接用 OpenCode 中配置的模型，无需 API key |
 | `RF_AI_BASE_URL` | 否 | OpenAI 兼容地址，默认 `https://api.openai.com/v1` |
-| `RF_AI_API_KEY` | 否 | 为空则只跑静态检查 |
-| `RF_AI_MODEL` | 否 | 默认 `gpt-4o-mini` |
+| `RF_AI_API_KEY` | 否 | OpenAI 后端使用；为空则只跑静态检查 |
+| `RF_AI_MODEL` | 否 | OpenAI 后端模型，默认 `gpt-4o-mini` |
 | `RF_AI_ENABLED` | 否 | `false` 可临时关闭 AI |
+| `RF_OPENCODE_BASE_URL` | 否 | OpenCode 服务地址，默认 `http://127.0.0.1:4096`（可用 `opencode api get /api/info` 查看实际地址） |
+| `RF_OPENCODE_PROVIDER_ID` / `RF_OPENCODE_MODEL_ID` | 否 | 默认 `opencode` / `hy4-flash-free` |
+| `RF_OPENCODE_VARIANT` / `RF_OPENCODE_AGENT` | 否 | 默认空 / `plan`（只读 agent，避免审查时改文件） |
+| `RF_OPENCODE_PASSWORD` | 否 | OpenCode 服务密码；留空则读取 `~/.config/opencode/service.json` 或 `OPENCODE_PASSWORD` |
 | `RF_SKILLS_ENABLED` | 否 | 默认 `true`；设为 `false` 则不注入技能 |
 | `RF_SKILLS_CACHE_DIR` | 否 | SKILL.md 磁盘缓存目录，默认系统临时目录下的 `reviewflow-skills` |
 | `RF_SKILLS_TIMEOUT` / `RF_SKILLS_MAX_RUNES` | 否 | 默认 15s / 12000（技能提示词预算） |
@@ -114,6 +119,24 @@ GitHub 事件中 `opened` / `reopened` / `synchronize` / `ready_for_review` 会�
 }
 ```
 
+## 使用 OpenCode 的模型评审
+
+设置 `RF_AI_BACKEND=opencode` 后，ReviewFlow 不再调用 OpenAI API，而是复用本机 OpenCode 服务里已配置的 provider 与模型（无需单独 API key）。
+
+```bash
+# 查看 OpenCode 服务地址
+opencode api get /api/info
+# {"version":"...","urls":["http://127.0.0.1:4096"],...}
+
+export RF_AI_BACKEND=opencode
+export RF_OPENCODE_BASE_URL=http://127.0.0.1:<port>
+# 模型、agent、密码通常可省略（见下表默认值）
+```
+
+调用链路：`POST /api/session`（以只读 `plan` agent 创建会话）→ `POST /api/session/{id}/prompt` → `POST /api/experimental/session/{id}/wait` → `GET /api/session/{id}/message` 取最新 assistant 文本 → 删除会话。鉴权使用 `Authorization: Basic base64("opencode:<password>")`，密码优先取 `RF_OPENCODE_PASSWORD`，其次 `OPENCODE_PASSWORD`，最后自动读取 `~/.config/opencode/service.json`。
+
+OpenCode 返回的是纯文本，模型被要求只输出约定的 JSON；解析器兼容 ````json` 代码块和前后说明文字。若模型不遵循格式，会在 MR/PR 总结里说明「AI 输出无法解析」并只保留静态检查结果。
+
 ## 审查技能（Skills）
 
 服务启动时会同步以下技能内容，按变更文件后缀自动选择并注入 AI 的 system prompt（总结评论里会列出本次启用的技能）：
@@ -138,7 +161,7 @@ internal/gitlab/                GitLab API 客户端、Webhook 数据结构、Pr
 internal/github/                GitHub PR 客户端、签名校验、Provider 实现
 internal/review/finding.go      分级与评论渲染
 internal/review/static.go       diff 行号解析与确定性规则
-internal/review/ai.go           AI 调用、JSON 容错、字段标准化
+internal/review/ai.go           OpenAI/OpenCode 双后端、JSON 容错、字段标准化
 internal/review/engine.go       审查编排、幂等、行号校验、总结渲染
 internal/skills/                技能同步/缓存/语言选择/提示词注入
 internal/server/server.go       Webhook HTTP 入口、来源校验、在途去重
@@ -150,7 +173,7 @@ internal/server/server.go       Webhook HTTP 入口、来源校验、在途去�
 go test ./...
 ```
 
-测试覆盖：diff 行号解析、描述/敏感信息/调试代码规则、AI JSON 容错与截断、行号幻觉降级、两个平台的 Webhook 鉴权与跳过逻辑、GitLab 客户端分页与项目路径转义、GitHub 客户端 Fetch/Status/Notes/Post 与签名校验、端到端的审查发帖与幂等（含 GitHub 行内位置）、技能的语言选择/渲染/远端-缓存-兜底降级。
+测试覆盖：diff 行号解析、描述/敏感信息/调试代码规则、AI JSON 容错与截断、行号幻觉降级、OpenCode 后端会话链路与凭据读取、两个平台的 Webhook 鉴权与跳过逻辑、GitLab 客户端分页与项目路径转义、GitHub 客户端 Fetch/Status/Notes/Post 与签名校验、端到端的审查发帖与幂等（含 GitHub 行内位置）、技能的语言选择/渲染/远端-缓存-兜底降级。
 
 ## 已知限制与后续方向
 
@@ -159,3 +182,4 @@ go test ./...
 - GitHub 的 check runs 需要 PAT 具备相应读取权限；取不到时只使用 commit status，结果可能显示为 `unknown`。
 - 静态规则内置在代码中；如需团队可配置 checklist，可下一步抽成配置文件。
 - AI 只看到 diff 与描述，不读取仓库全文；跨文件语义问题可能需要补充上下文检索。
+- OpenCode 后端依赖本机 OpenCode 服务正在运行且 provider 已登录/有额度；服务不可用时自动降级为静态检查。

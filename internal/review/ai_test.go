@@ -1,8 +1,15 @@
 package review
 
 import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseAIResultWithFence(t *testing.T) {
@@ -45,6 +52,86 @@ func TestToFindingsLimitsAndAliases(t *testing.T) {
 	}
 	if len([]rune(got[2].Detail)) > 810 || !strings.HasPrefix(got[2].Detail, strings.Repeat("细", 800)) {
 		t.Errorf("详情截断失败: %+v", got[2])
+	}
+}
+
+func TestOpenCodeBackend(t *testing.T) {
+	var createBody map[string]any
+	var promptText string
+	var auth string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/session", func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&createBody)
+		_, _ = w.Write([]byte(`{"data":{"id":"ses_test"}}`))
+	})
+	mux.HandleFunc("/api/session/ses_test/prompt", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		promptText = body.Text
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/api/experimental/session/ses_test/wait", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mux.HandleFunc("/api/session/ses_test/message", func(w http.ResponseWriter, r *http.Request) {
+		text := `{"summary":"整体不错","findings":[{"severity":"BLOCKER","title":"空指针","file":"a.go","line":7}]}`
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []any{map[string]any{
+				"type":    "assistant",
+				"content": []any{map[string]string{"type": "text", "text": text}},
+			}},
+		})
+	})
+	mux.HandleFunc("/api/session/ses_test", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewClient(Config{
+		Backend:            BackendOpenCode,
+		OpenCodeBaseURL:    srv.URL,
+		OpenCodePassword:   "pwd",
+		OpenCodeProviderID: "opencode",
+		OpenCodeModelID:    "hy4-flash-free",
+		OpenCodeAgent:      "plan",
+		Timeout:            5 * time.Second,
+	})
+	result, err := client.Review(context.Background(), AIInput{
+		Title: "修复登录", Description: "Why: 修复", Diff: "@@ -0,0 +1 @@\n+x\n",
+	})
+	if err != nil {
+		t.Fatalf("Review: %v", err)
+	}
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("opencode:pwd"))
+	if auth != wantAuth {
+		t.Errorf("Authorization = %q, want %q", auth, wantAuth)
+	}
+	model, ok := createBody["model"].(map[string]any)
+	if !ok || model["id"] != "hy4-flash-free" || createBody["agent"] != "plan" {
+		t.Errorf("创建 session 参数错误: %+v", createBody)
+	}
+	if !strings.Contains(promptText, "修复登录") || !strings.Contains(promptText, "BLOCKER") {
+		t.Errorf("prompt 内容不完整: %q", promptText)
+	}
+	if result.Summary != "整体不错" || len(result.Findings) != 1 {
+		t.Fatalf("结果错误: %+v", result)
+	}
+}
+
+func TestReadServicePassword(t *testing.T) {
+	path := t.TempDir() + "/service.json"
+	if err := os.WriteFile(path, []byte(`{"password":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readServicePassword(path); got != "secret" {
+		t.Errorf("password = %q", got)
+	}
+	if got := readServicePassword(path + ".missing"); got != "" {
+		t.Errorf("缺失文件应返回空，got %q", got)
 	}
 }
 

@@ -40,6 +40,25 @@ func TestValidateRequiresSecret(t *testing.T) {
 	}
 }
 
+func TestAIBackend(t *testing.T) {
+	t.Setenv("RF_GITLAB_TOKEN", "tok")
+	t.Setenv("RF_WEBHOOK_SECRET", "sec")
+	t.Setenv("RF_AI_API_KEY", "")
+	t.Setenv("RF_AI_BACKEND", "opencode")
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !c.AIEnabled || c.OpenCodeModelID != "hy4-flash-free" || c.OpenCodeAgent != "plan" {
+		t.Fatalf("OpenCode 配置错误: %+v", c)
+	}
+
+	t.Setenv("RF_AI_BACKEND", "bad")
+	if _, err := Load(); err == nil {
+		t.Fatal("非法 AI 后端应报错")
+	}
+}
+
 func TestValidateGitHubRequiresSecret(t *testing.T) {
 	t.Setenv("RF_GITLAB_TOKEN", "tok")
 	t.Setenv("RF_WEBHOOK_SECRET", "sec")
